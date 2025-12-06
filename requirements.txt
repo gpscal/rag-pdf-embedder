@@ -1,0 +1,8 @@
+# RAG PDF Embedder Dependencies
+# Install with: pip install -r requirements.txt
+
+# HTTP requests for Ollama API
+requests>=2.28.0
+
+# Environment variable management
+python-dotenv>=1.0.0
