@@ -69,9 +69,14 @@ DEFAULT_LLM_MODEL = os.getenv("LLM_MODEL", "llama3.2:latest")
 LLM_TIMEOUT = int(os.getenv("LLM_TIMEOUT", "120"))
 
 # RAG settings
-CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "1000"))
-CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "200"))
+CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "1500"))
+CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "300"))
+MIN_CHUNK_SIZE = int(os.getenv("MIN_CHUNK_SIZE", "200"))
 DEFAULT_TOP_K = int(os.getenv("TOP_K", "5"))
+
+# Chapter detection patterns
+CHAPTER_PATTERN = re.compile(r'^(?:CHAPTER|Chapter)\s+(\d+)[:\s]+(.+?)$', re.MULTILINE)
+PART_PATTERN = re.compile(r'^(?:PART|Part)\s+([IVX\d]+)[:\s]+(.+?)$', re.MULTILINE)
 
 # Database settings
 DB_PATH = get_env_path("DB_PATH", "./embeddings.db")
@@ -118,55 +123,130 @@ def cosine_similarity(vec1: list[float], vec2: list[float]) -> float:
 # TEXT PROCESSING
 # =============================================================================
 
-def chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[dict]:
-    """Split text into overlapping chunks, trying to break at paragraph/section boundaries."""
+def detect_chapter(text: str) -> tuple[Optional[int], Optional[str]]:
+    """Detect if text starts with a chapter heading. Returns (chapter_num, chapter_title) or (None, None)."""
+    # Match "Chapter X: Title" or "CHAPTER X Title" at the start
+    match = re.match(r'^(?:CHAPTER|Chapter)\s+(\d+)[:\s]+(.+?)(?:\n|$)', text.strip())
+    if match:
+        return int(match.group(1)), match.group(2).strip()
+    return None, None
+
+
+def chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP, 
+               min_size: int = MIN_CHUNK_SIZE) -> list[dict]:
+    """Split text into overlapping chunks with chapter tracking, avoiding tiny orphan chunks."""
     chunks = []
     
     # Clean up the text
     text = re.sub(r'\n{3,}', '\n\n', text)  # Normalize multiple newlines
     
-    # Try to split by common section patterns
-    section_pattern = r'\n(?=Chapter \d+|Part [IVX]+|CHAPTER|\d+\.\s+[A-Z]|Section \d+|#{1,3}\s)'
-    sections = re.split(section_pattern, text)
+    # Track current chapter context
+    current_chapter_num = None
+    current_chapter_title = None
     
+    # Split into paragraphs first for more control
+    paragraphs = text.split('\n\n')
+    
+    current_chunk = ""
+    chunk_start = 0
     current_pos = 0
-    for section in sections:
-        if len(section) <= chunk_size:
-            if section.strip():
-                chunks.append({
-                    "text": section.strip(),
-                    "start_pos": current_pos,
-                    "end_pos": current_pos + len(section)
-                })
-        else:
-            # Split large sections into smaller chunks
-            paragraphs = section.split('\n\n')
-            current_chunk = ""
-            chunk_start = current_pos
-            
-            for para in paragraphs:
-                if len(current_chunk) + len(para) < chunk_size:
-                    current_chunk += para + "\n\n"
-                else:
-                    if current_chunk.strip():
-                        chunks.append({
-                            "text": current_chunk.strip(),
-                            "start_pos": chunk_start,
-                            "end_pos": chunk_start + len(current_chunk)
-                        })
-                    # Start new chunk with overlap
-                    overlap_text = current_chunk[-overlap:] if len(current_chunk) > overlap else current_chunk
-                    current_chunk = overlap_text + para + "\n\n"
-                    chunk_start = chunk_start + len(current_chunk) - len(overlap_text) - len(para) - 2
-            
-            if current_chunk.strip():
+    
+    for para in paragraphs:
+        para = para.strip()
+        if not para:
+            current_pos += 2  # Account for \n\n
+            continue
+        
+        # Check if this paragraph is a chapter heading
+        chapter_num, chapter_title = detect_chapter(para)
+        if chapter_num is not None:
+            # Save current chunk before starting new chapter (if it's substantial)
+            if current_chunk.strip() and len(current_chunk.strip()) >= min_size:
                 chunks.append({
                     "text": current_chunk.strip(),
                     "start_pos": chunk_start,
-                    "end_pos": chunk_start + len(current_chunk)
+                    "end_pos": current_pos,
+                    "chapter_num": current_chapter_num,
+                    "chapter_title": current_chapter_title
                 })
+                current_chunk = ""
+            elif current_chunk.strip():
+                # Tiny chunk - will be merged with the chapter content
+                pass  # Keep current_chunk to merge with chapter
+            
+            # Update chapter context
+            current_chapter_num = chapter_num
+            current_chapter_title = chapter_title
+            chunk_start = current_pos
         
-        current_pos += len(section)
+        # Check if we need to start a new chunk (size limit reached)
+        if len(current_chunk) + len(para) + 2 > chunk_size and len(current_chunk) >= min_size:
+            # Save current chunk
+            chunks.append({
+                "text": current_chunk.strip(),
+                "start_pos": chunk_start,
+                "end_pos": current_pos,
+                "chapter_num": current_chapter_num,
+                "chapter_title": current_chapter_title
+            })
+            
+            # Start new chunk with overlap (grab last portion of previous chunk for context)
+            overlap_text = ""
+            if overlap > 0 and len(current_chunk) > overlap:
+                # Try to break at a sentence or paragraph boundary within overlap zone
+                overlap_zone = current_chunk[-overlap*2:-overlap//2] if len(current_chunk) > overlap*2 else current_chunk[-overlap:]
+                # Find a good break point (period, newline)
+                for sep in ['\n', '. ', '? ', '! ']:
+                    if sep in overlap_zone:
+                        idx = overlap_zone.rfind(sep)
+                        overlap_text = overlap_zone[idx+len(sep):] + current_chunk[-overlap//2:]
+                        break
+                else:
+                    overlap_text = current_chunk[-overlap:]
+            
+            current_chunk = overlap_text + "\n\n" + para if overlap_text else para
+            chunk_start = current_pos - len(overlap_text) if overlap_text else current_pos
+        else:
+            # Add to current chunk
+            if current_chunk:
+                current_chunk += "\n\n" + para
+            else:
+                current_chunk = para
+        
+        current_pos += len(para) + 2  # +2 for the \n\n separator
+    
+    # Don't forget the last chunk
+    if current_chunk.strip():
+        # If it's too small, try to merge with previous chunk
+        if len(current_chunk.strip()) < min_size and chunks:
+            # Merge with previous chunk if combined size is reasonable
+            prev_chunk = chunks[-1]
+            combined = prev_chunk["text"] + "\n\n" + current_chunk.strip()
+            if len(combined) <= chunk_size * 1.5:  # Allow some flexibility
+                chunks[-1] = {
+                    "text": combined,
+                    "start_pos": prev_chunk["start_pos"],
+                    "end_pos": current_pos,
+                    "chapter_num": prev_chunk["chapter_num"],
+                    "chapter_title": prev_chunk["chapter_title"]
+                }
+            else:
+                # Still add it even if small - better than losing content
+                chunks.append({
+                    "text": current_chunk.strip(),
+                    "start_pos": chunk_start,
+                    "end_pos": current_pos,
+                    "chapter_num": current_chapter_num,
+                    "chapter_title": current_chapter_title
+                })
+        else:
+            chunks.append({
+                "text": current_chunk.strip(),
+                "start_pos": chunk_start,
+                "end_pos": current_pos,
+                "chapter_num": current_chapter_num,
+                "chapter_title": current_chapter_title
+            })
     
     return chunks
 
@@ -195,42 +275,59 @@ def init_db() -> sqlite3.Connection:
     table_exists = cursor.fetchone() is not None
     
     if table_exists:
-        # Check if we need to migrate (old schema doesn't have text_hash)
+        # Check if we need to migrate
         cursor.execute("PRAGMA table_info(chunks)")
         columns = {row[1] for row in cursor.fetchall()}
         
-        if "text_hash" not in columns:
-            print("🔄 Migrating database to new schema...")
+        needs_migration = "text_hash" not in columns or "chapter_num" not in columns
+        
+        if needs_migration:
+            print("🔄 Migrating database to new schema with chapter metadata...")
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS chunks_new (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     text TEXT NOT NULL,
                     start_pos INTEGER,
                     end_pos INTEGER,
+                    chapter_num INTEGER,
+                    chapter_title TEXT,
                     embedding TEXT NOT NULL,
                     text_hash TEXT UNIQUE NOT NULL,
                     model TEXT NOT NULL
                 )
             """)
             
+            # Get old model info if available
             cursor.execute("SELECT value FROM metadata WHERE key='model'")
             row = cursor.fetchone()
             old_model = row[0] if row else "unknown"
             
-            cursor.execute("SELECT text, start_pos, end_pos, embedding FROM chunks")
-            rows = cursor.fetchall()
-            for text, start_pos, end_pos, embedding in rows:
-                text_hash = get_chunk_hash(text)
-                cursor.execute(
-                    """INSERT OR IGNORE INTO chunks_new 
-                       (text, start_pos, end_pos, embedding, text_hash, model) 
-                       VALUES (?, ?, ?, ?, ?, ?)""",
-                    (text, start_pos, end_pos, embedding, text_hash, old_model)
-                )
+            # Migrate existing data
+            if "text_hash" in columns:
+                cursor.execute("SELECT text, start_pos, end_pos, embedding, text_hash, model FROM chunks")
+                rows = cursor.fetchall()
+                for text, start_pos, end_pos, embedding, text_hash, model in rows:
+                    cursor.execute(
+                        """INSERT OR IGNORE INTO chunks_new 
+                           (text, start_pos, end_pos, chapter_num, chapter_title, embedding, text_hash, model) 
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (text, start_pos, end_pos, None, None, embedding, text_hash, model)
+                    )
+            else:
+                cursor.execute("SELECT text, start_pos, end_pos, embedding FROM chunks")
+                rows = cursor.fetchall()
+                for text, start_pos, end_pos, embedding in rows:
+                    text_hash = get_chunk_hash(text)
+                    cursor.execute(
+                        """INSERT OR IGNORE INTO chunks_new 
+                           (text, start_pos, end_pos, chapter_num, chapter_title, embedding, text_hash, model) 
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (text, start_pos, end_pos, None, None, embedding, text_hash, old_model)
+                    )
             
             cursor.execute("DROP TABLE chunks")
             cursor.execute("ALTER TABLE chunks_new RENAME TO chunks")
-            print(f"   Migrated {len(rows)} chunks from old schema")
+            print(f"   Migrated {len(rows)} chunks to new schema")
     else:
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS chunks (
@@ -238,6 +335,8 @@ def init_db() -> sqlite3.Connection:
                 text TEXT NOT NULL,
                 start_pos INTEGER,
                 end_pos INTEGER,
+                chapter_num INTEGER,
+                chapter_title TEXT,
                 embedding TEXT NOT NULL,
                 text_hash TEXT UNIQUE NOT NULL,
                 model TEXT NOT NULL
@@ -348,9 +447,10 @@ def build_index(force_rebuild: bool = False):
             embedding = get_embedding(chunk["text"])
             cursor.execute(
                 """INSERT OR IGNORE INTO chunks 
-                   (text, start_pos, end_pos, embedding, text_hash, model) 
-                   VALUES (?, ?, ?, ?, ?, ?)""",
+                   (text, start_pos, end_pos, chapter_num, chapter_title, embedding, text_hash, model) 
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (chunk["text"], chunk["start_pos"], chunk["end_pos"],
+                 chunk.get("chapter_num"), chunk.get("chapter_title"),
                  json.dumps(embedding), chunk["hash"], _config["embed_model"])
             )
             embedded_count += 1
@@ -452,8 +552,14 @@ def print_completion_status(conn: sqlite3.Connection, source_chunks: int, source
 # SEARCH FUNCTIONS
 # =============================================================================
 
-def search(query: str, top_k: int = None) -> list[dict]:
-    """Search for relevant chunks using semantic similarity."""
+def search(query: str, top_k: int = None, chapter_filter: int = None) -> list[dict]:
+    """Search for relevant chunks using semantic similarity.
+    
+    Args:
+        query: The search query
+        top_k: Number of results to return
+        chapter_filter: If set, only return chunks from this chapter number
+    """
     if top_k is None:
         top_k = _config["top_k"]
     
@@ -466,17 +572,26 @@ def search(query: str, top_k: int = None) -> list[dict]:
     
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
-    cursor.execute("SELECT id, text, embedding FROM chunks")
+    
+    if chapter_filter is not None:
+        cursor.execute(
+            "SELECT id, text, embedding, chapter_num, chapter_title FROM chunks WHERE chapter_num = ?",
+            (chapter_filter,)
+        )
+    else:
+        cursor.execute("SELECT id, text, embedding, chapter_num, chapter_title FROM chunks")
     
     results = []
     for row in cursor.fetchall():
-        chunk_id, text, embedding_json = row
+        chunk_id, text, embedding_json, chapter_num, chapter_title = row
         embedding = json.loads(embedding_json)
         similarity = cosine_similarity(query_embedding, embedding)
         results.append({
             "id": chunk_id,
             "text": text,
-            "similarity": similarity
+            "similarity": similarity,
+            "chapter_num": chapter_num,
+            "chapter_title": chapter_title
         })
     
     conn.close()
@@ -485,11 +600,29 @@ def search(query: str, top_k: int = None) -> list[dict]:
     return results[:top_k]
 
 
+def detect_chapter_query(query: str) -> Optional[int]:
+    """Detect if the query is asking about a specific chapter. Returns chapter number or None."""
+    query_lower = query.lower()
+    # Match patterns like "chapter 3", "ch 3", "chap 3", "chapter3"
+    match = re.search(r'(?:chapter|chap|ch)\.?\s*(\d+)', query_lower)
+    if match:
+        return int(match.group(1))
+    return None
+
+
 def format_context(chunks: list[dict]) -> str:
     """Format retrieved chunks as context for the LLM."""
     context_parts = []
     for i, chunk in enumerate(chunks, 1):
-        context_parts.append(f"[Reference {i} (relevance: {chunk['similarity']:.2f})]\n{chunk['text']}")
+        # Build reference header with chapter info if available
+        chapter_info = ""
+        if chunk.get("chapter_num"):
+            chapter_info = f" - Chapter {chunk['chapter_num']}"
+            if chunk.get("chapter_title"):
+                chapter_info += f": {chunk['chapter_title']}"
+        
+        header = f"[Reference {i} (relevance: {chunk['similarity']:.2f}){chapter_info}]"
+        context_parts.append(f"{header}\n{chunk['text']}")
     return "\n\n---\n\n".join(context_parts)
 
 
@@ -501,12 +634,28 @@ def query_mode(query: str, show_context: bool = True):
     """Search and display relevant content."""
     print(f"🔍 Searching for: {query}\n")
     
-    results = search(query)
+    # Check for chapter-specific query
+    chapter_num = detect_chapter_query(query)
+    if chapter_num:
+        print(f"📖 Filtering for Chapter {chapter_num}\n")
+        results = search(query, chapter_filter=chapter_num)
+        if not results:
+            print(f"   No results in Chapter {chapter_num}, searching all chapters...\n")
+            results = search(query)
+    else:
+        results = search(query)
     
     if show_context:
         print("=" * 60)
         for i, r in enumerate(results, 1):
-            print(f"\n📄 Result {i} (similarity: {r['similarity']:.3f})")
+            chapter_info = ""
+            if r.get("chapter_num"):
+                chapter_info = f" [Ch.{r['chapter_num']}"
+                if r.get("chapter_title"):
+                    chapter_info += f": {r['chapter_title'][:30]}..."
+                chapter_info += "]"
+            
+            print(f"\n📄 Result {i} (similarity: {r['similarity']:.3f}){chapter_info}")
             print("-" * 40)
             text = r['text'][:500] + "..." if len(r['text']) > 500 else r['text']
             print(text)
@@ -543,7 +692,28 @@ def ask_with_rag(question: str):
     """Query with RAG context and send to Ollama."""
     print(f"🔍 Finding relevant content for: {question}\n")
     
-    results = search(question, top_k=_config["top_k"])
+    # Check if user is asking about a specific chapter
+    chapter_num = detect_chapter_query(question)
+    
+    if chapter_num:
+        print(f"📖 Detected chapter {chapter_num} query - filtering results...\n")
+        # First try to get results from the specific chapter
+        results = search(question, top_k=_config["top_k"] * 2, chapter_filter=chapter_num)
+        
+        if len(results) < 3:
+            # Fall back to general search if not enough chapter-specific results
+            print(f"   (Supplementing with general search results)\n")
+            general_results = search(question, top_k=_config["top_k"])
+            # Combine: chapter results first, then general
+            seen_ids = {r["id"] for r in results}
+            for r in general_results:
+                if r["id"] not in seen_ids:
+                    results.append(r)
+                    if len(results) >= _config["top_k"]:
+                        break
+    else:
+        results = search(question, top_k=_config["top_k"])
+    
     context = format_context(results)
     
     prompt = build_prompt(question, context)

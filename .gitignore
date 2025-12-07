@@ -1,0 +1,9 @@
+venv/
+.env
+
+documents/
+
+__pycache__
+
+
+embeddings.db
