@@ -86,6 +86,7 @@ _config = {
     "top_k": DEFAULT_TOP_K,
     "document_path": DOCUMENT_PATH,
     "db_path": DB_PATH,
+    "show_thinking": False,
 }
 
 
@@ -568,13 +569,33 @@ def ask_with_rag(question: str):
     spinner_thread.start()
     
     try:
+        # Check if this is a thinking model and thinking is enabled
+        is_thinking_model = any(x in llm_model.lower() for x in ["deepseek-r1", "qwq", "qwen3"])
+        use_thinking = _config.get("show_thinking") and is_thinking_model
+        
+        if use_thinking:
+            # Use chat API for thinking models to get thinking output
+            payload = {
+                "model": llm_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": True,
+                "think": True  # Enable thinking output
+            }
+            api_endpoint = f"{OLLAMA_URL}/api/chat"
+        else:
+            # Use generate API for regular models or when thinking is disabled
+            payload = {"model": llm_model, "prompt": prompt, "stream": True}
+            api_endpoint = f"{OLLAMA_URL}/api/generate"
+        
         response = requests.post(
-            f"{OLLAMA_URL}/api/generate",
-            json={"model": llm_model, "prompt": prompt, "stream": True},
+            api_endpoint,
+            json=payload,
             stream=True,
             timeout=(10, LLM_TIMEOUT)
         )
         response.raise_for_status()
+        
+        in_thinking = False
         
         for line in response.iter_lines():
             if line:
@@ -583,8 +604,43 @@ def ask_with_rag(question: str):
                     print("\r" + " " * 40 + "\r", end="", flush=True)
                 
                 data = json.loads(line)
-                print(data.get("response", ""), end="", flush=True)
+                
+                if use_thinking:
+                    # Chat API response format
+                    message = data.get("message", {})
+                    
+                    # Handle thinking content (appears before main content)
+                    thinking = message.get("thinking", "")
+                    if thinking:
+                        if not in_thinking:
+                            in_thinking = True
+                            print("💭 \033[2m", end="", flush=True)  # Start dim text
+                        print(thinking, end="", flush=True)
+                    
+                    # Handle main content
+                    content = message.get("content", "")
+                    if content:
+                        if in_thinking:
+                            in_thinking = False
+                            print("\033[0m\n\n", end="", flush=True)  # End dim, add newlines
+                        print(content, end="", flush=True)
+                else:
+                    # Generate API response format - filter out any thinking tags
+                    text = data.get("response", "")
+                    
+                    # Filter out thinking blocks
+                    if "<think>" in text:
+                        in_thinking = True
+                        text = text.split("<think>")[0]
+                    if "</think>" in text:
+                        in_thinking = False
+                        text = text.split("</think>")[-1]
+                    if not in_thinking:
+                        print(text, end="", flush=True)
+                
                 if data.get("done"):
+                    if in_thinking:
+                        print("\033[0m", end="", flush=True)  # Reset formatting if still in thinking
                     print()
                     if "total_duration" in data:
                         duration = data["total_duration"] / 1e9
@@ -760,6 +816,8 @@ Configuration:
                         help="Path to document (overrides .env)")
     parser.add_argument("--db", type=str,
                         help="Path to database (overrides .env)")
+    parser.add_argument("--think", "-t", action="store_true",
+                        help="Show thinking/reasoning process (for deepseek-r1 and similar models)")
     
     args = parser.parse_args()
     
@@ -772,6 +830,8 @@ Configuration:
         _config["document_path"] = Path(args.document)
     if args.db:
         _config["db_path"] = Path(args.db)
+    if args.think:
+        _config["show_thinking"] = True
     
     if args.build:
         build_index(force_rebuild=args.force)

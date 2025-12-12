@@ -1,0 +1,5 @@
+*.db 
+documents/
+venv/
+.env
+pdfs/*

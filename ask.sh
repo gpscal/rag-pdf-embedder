@@ -22,6 +22,7 @@ fi
 LLM_MODEL=""
 INTERACTIVE=false
 QUERY_MODE=false
+SHOW_THINKING=false
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -38,6 +39,10 @@ while [[ $# -gt 0 ]]; do
             QUERY_MODE=true
             shift
             ;;
+        -t|--think)
+            SHOW_THINKING=true
+            shift
+            ;;
         -h|--help)
             echo ""
             echo "RAG PDF Embedder - Quick Ask"
@@ -52,11 +57,13 @@ while [[ $# -gt 0 ]]; do
             echo "  -m, --model <name>    LLM model to use (e.g., llama3.2, mistral)"
             echo "  -i, --interactive     Start interactive Q&A session"
             echo "  -q, --query           Search only (show relevant chunks)"
+            echo "  -t, --think           Show thinking/reasoning (for deepseek-r1)"
             echo "  -h, --help            Show this help message"
             echo ""
             echo "Examples:"
             echo "  ./ask.sh \"What is the main topic?\""
             echo "  ./ask.sh -m mistral:latest \"Explain the key concepts\""
+            echo "  ./ask.sh -t \"Complex question\"   # Show reasoning"
             echo "  ./ask.sh -q \"configuration\""
             echo "  ./ask.sh -i"
             echo ""
@@ -81,6 +88,9 @@ if [ "$INTERACTIVE" = true ]; then
     if [ -n "$LLM_MODEL" ]; then
         CMD="$CMD --llm \"$LLM_MODEL\""
     fi
+    if [ "$SHOW_THINKING" = true ]; then
+        CMD="$CMD --think"
+    fi
     CMD="$CMD --interactive"
 elif [ "$QUERY_MODE" = true ]; then
     if [ -z "$QUESTION" ]; then
@@ -102,6 +112,9 @@ else
     
     if [ -n "$LLM_MODEL" ]; then
         CMD="$CMD --llm \"$LLM_MODEL\""
+    fi
+    if [ "$SHOW_THINKING" = true ]; then
+        CMD="$CMD --think"
     fi
     CMD="$CMD --ask \"$QUESTION\""
 fi

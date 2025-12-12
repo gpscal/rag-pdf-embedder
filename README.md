@@ -8,6 +8,7 @@ A local RAG (Retrieval-Augmented Generation) system that lets you ask questions 
 - 🧠 **Local AI** - Uses Ollama for embeddings and LLM responses (100% local)
 - 🔍 **Semantic Search** - Find relevant content based on meaning, not just keywords
 - 💬 **RAG-Powered Q&A** - Get accurate answers grounded in your document
+- 💭 **Reasoning Model Support** - Show thinking process with DeepSeek-R1 and similar models
 - 📊 **Incremental Indexing** - Resume interrupted embedding builds
 - ⚙️ **Configurable** - Choose your embedding model, LLM, and chunk settings
 - 🚀 **Easy Setup** - Single script deployment
@@ -24,6 +25,7 @@ A local RAG (Retrieval-Augmented Generation) system that lets you ask questions 
   - [Converting PDFs](#converting-pdfs)
   - [Building the Index](#building-the-index)
   - [Asking Questions](#asking-questions)
+  - [Using Reasoning Models](#using-reasoning-models)
   - [Interactive Mode](#interactive-mode)
 - [Model Recommendations](#model-recommendations)
 - [Troubleshooting](#troubleshooting)
@@ -140,6 +142,7 @@ cp .env.example .env
 | `OLLAMA_URL` | Ollama API endpoint | `http://localhost:11434` |
 | `EMBED_MODEL` | Model for creating embeddings | `nomic-embed-text:latest` |
 | `LLM_MODEL` | Model for answering questions | `llama3.2:latest` |
+| `LLM_TIMEOUT` | Timeout for LLM responses (seconds) | `120` |
 | `CHUNK_SIZE` | Characters per chunk | `1000` |
 | `CHUNK_OVERLAP` | Overlap between chunks | `200` |
 | `TOP_K` | Number of chunks to retrieve | `5` |
@@ -155,7 +158,10 @@ DOCUMENT_DESCRIPTION=Complete user guide for XYZ product
 
 # Model settings
 EMBED_MODEL=nomic-embed-text:latest
-LLM_MODEL=llama3.2:latest
+LLM_MODEL=deepseek-r1:8b
+
+# Increase timeout for reasoning models
+LLM_TIMEOUT=180
 ```
 
 ## Usage
@@ -236,6 +242,25 @@ python rag_embedder.py --llm llama3.1:8b --ask "Summarize chapter 1"
 python rag_embedder.py --query "installation"
 ```
 
+### Using Reasoning Models
+
+For complex questions that benefit from step-by-step reasoning, you can use models like DeepSeek-R1 with the `--think` flag to see the model's thought process:
+
+```bash
+# Show thinking/reasoning process
+python rag_embedder.py --ask "Explain how to perform a network scan" --think
+./ask.sh -t "What are the steps to crack a password hash?"
+
+# Combine with model selection
+./ask.sh -m deepseek-r1:8b -t "Compare these two approaches"
+```
+
+When `--think` is enabled with a reasoning model (deepseek-r1, qwq, qwen3), you'll see:
+- 💭 The model's reasoning process (displayed in dim text)
+- Followed by the final answer
+
+**Note:** Reasoning models take longer to respond but can provide more thorough analysis for complex questions. Consider increasing `LLM_TIMEOUT` in your `.env` file (e.g., `LLM_TIMEOUT=180`).
+
 ### Interactive Mode
 
 For multiple questions, use interactive mode:
@@ -246,6 +271,9 @@ python rag_embedder.py --interactive
 
 # Or with the quick script
 ./ask.sh -i
+
+# With thinking enabled
+./ask.sh -i -t
 ```
 
 In interactive mode:
@@ -273,6 +301,18 @@ python rag_embedder.py --interactive     # Interactive Q&A mode
 --top-k, -k     Number of chunks to retrieve
 --document, -d  Override document path
 --db            Override database path
+--think, -t     Show reasoning process (for deepseek-r1, qwq, qwen3)
+```
+
+**Quick script (ask.sh) options:**
+
+```bash
+./ask.sh "question"           # Ask a question
+./ask.sh -m <model> "question"  # Use specific LLM model
+./ask.sh -t "question"        # Show thinking/reasoning
+./ask.sh -q "search term"     # Search only (no LLM)
+./ask.sh -i                   # Interactive mode
+./ask.sh -h                   # Show help
 ```
 
 ## Model Recommendations
@@ -283,6 +323,8 @@ python rag_embedder.py --interactive     # Interactive Q&A mode
 |-------|------|-------|---------|----------|
 | `nomic-embed-text:latest` | 274MB | Fast | Good | General use (recommended) |
 | `mxbai-embed-large:latest` | 670MB | Medium | Higher | Better accuracy |
+| `qwen3-embedding:0.6b` | 0.6GB | Fast | Good | Lightweight alternative |
+| `qwen3-embedding:8b` | 8GB | Slower | Higher | Best accuracy |
 | `all-minilm:latest` | 46MB | Fastest | Lower | Quick testing |
 
 ### LLM Models
@@ -292,14 +334,26 @@ python rag_embedder.py --interactive     # Interactive Q&A mode
 | `llama3.2:latest` | 2GB | Fast | Good | General use (recommended) |
 | `llama3.1:8b` | 4.7GB | Medium | Higher | Better responses |
 | `mistral:latest` | 4.1GB | Medium | Good | Alternative to Llama |
-| `deepseek-r1:8b` | 4.9GB | Slower | High | Complex reasoning |
+| `deepseek-r1:8b` | 4.9GB | Slower | High | Complex reasoning (use with `--think`) |
 | `qwen2.5:7b` | 4.4GB | Medium | Good | Multilingual |
 | `phi3:latest` | 2.2GB | Fast | Good | Lightweight |
+
+### Reasoning Models
+
+Reasoning models like `deepseek-r1:8b` use chain-of-thought reasoning before answering. They're particularly useful for:
+
+- **Complex analytical questions** requiring multi-step reasoning
+- **Questions requiring inference** from the context
+- **Synthesis of information** from multiple sources
+- **Comparison and evaluation** tasks
 
 Pull models with:
 
 ```bash
 ollama pull <model-name>
+
+# For example, to use reasoning:
+ollama pull deepseek-r1:8b
 ```
 
 ## Troubleshooting
@@ -362,6 +416,11 @@ pdftotext output.pdf documents/output.txt
 - Ensure your PDF converted properly (check the .txt file)
 - Try rebuilding with a better embedding model
 
+**Problem:** Reasoning model times out
+
+- Increase `LLM_TIMEOUT` in `.env` (e.g., `LLM_TIMEOUT=180` or higher)
+- Reasoning models like deepseek-r1 take longer but provide more thorough answers
+
 ## How It Works
 
 1. **PDF Conversion**: `pdftotext` extracts text from your PDF
@@ -377,42 +436,46 @@ pdftotext output.pdf documents/output.txt
    - Cosine similarity finds the most relevant chunks
    - The top-K chunks become context for the LLM
    - The LLM generates an answer based on the context
+   - (Optional) Reasoning models show their thought process with `--think`
 
 ```
 ┌─────────────┐     ┌─────────────┐     ┌─────────────┐
 │   Your PDF  │────▶│  pdftotext  │────▶│  .txt file  │
 └─────────────┘     └─────────────┘     └─────────────┘
-                                               │
-                                               ▼
-                                        ┌─────────────┐
-                                        │   Chunking  │
-                                        └─────────────┘
-                                               │
-                                               ▼
+                                              │
+                                              ▼
+                                       ┌─────────────┐
+                                       │   Chunking  │
+                                       └─────────────┘
+                                              │
+                                              ▼
 ┌─────────────┐     ┌─────────────┐     ┌─────────────┐
 │  Ollama     │────▶│  Embedding  │────▶│  SQLite DB  │
 │  (embed)    │     │   Vectors   │     │ (storage)   │
 └─────────────┘     └─────────────┘     └─────────────┘
-                                               │
-                                               │
-      ┌────────────────────────────────────────┘
-      │
-      ▼
+                                              │
+                                              │
+     ┌────────────────────────────────────────┘
+     │
+     ▼
 ┌─────────────┐     ┌─────────────┐     ┌─────────────┐
 │  Question   │────▶│  Semantic   │────▶│  Top-K      │
 │  Embedding  │     │   Search    │     │  Chunks     │
 └─────────────┘     └─────────────┘     └─────────────┘
-                                               │
-                                               ▼
-                                        ┌─────────────┐
-                                        │   Ollama    │
-                                        │   (LLM)     │
-                                        └─────────────┘
-                                               │
-                                               ▼
-                                        ┌─────────────┐
-                                        │   Answer    │
-                                        └─────────────┘
+                                              │
+                                              ▼
+                                       ┌─────────────┐
+                                       │   Ollama    │
+                                       │   (LLM)     │
+                                       └─────────────┘
+                                              │
+                            ┌─────────────────┴─────────────────┐
+                            │                                   │
+                            ▼                                   ▼
+                     ┌─────────────┐                     ┌─────────────┐
+                     │  💭 Think   │ (with --think)     │   Answer    │
+                     │  (reasoning)│ ─────────────────▶ │             │
+                     └─────────────┘                     └─────────────┘
 ```
 
 ## File Structure
@@ -429,7 +492,7 @@ rag-pdf-embedder/
 ├── README.md          # This file
 ├── documents/         # Default location for text files
 │   └── *.txt          # Your converted documents
-└── embeddings.db      # SQLite database (created on build)
+└── *.db               # SQLite database (created on build)
 ```
 
 ## License
