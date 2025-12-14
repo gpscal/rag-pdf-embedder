@@ -3,3 +3,5 @@ documents/
 venv/
 .env
 pdfs/*
+archive/
+__pycache__

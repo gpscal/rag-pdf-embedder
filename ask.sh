@@ -23,6 +23,8 @@ LLM_MODEL=""
 INTERACTIVE=false
 QUERY_MODE=false
 SHOW_THINKING=false
+WEB_SEARCH=false
+WEB_SOURCES=""
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -43,6 +45,14 @@ while [[ $# -gt 0 ]]; do
             SHOW_THINKING=true
             shift
             ;;
+        -w|--web)
+            WEB_SEARCH=true
+            shift
+            ;;
+        --web-sources)
+            WEB_SOURCES="$2"
+            shift 2
+            ;;
         -h|--help)
             echo ""
             echo "RAG PDF Embedder - Quick Ask"
@@ -52,18 +62,23 @@ while [[ $# -gt 0 ]]; do
             echo "  ./ask.sh -m <model> \"Question\"    Use specific LLM model"
             echo "  ./ask.sh -i                        Interactive mode"
             echo "  ./ask.sh -q \"search term\"         Search mode (no LLM)"
+            echo "  ./ask.sh -w \"Question\"            Enable web search augmentation"
             echo ""
             echo "Options:"
             echo "  -m, --model <name>    LLM model to use (e.g., llama3.2, mistral)"
             echo "  -i, --interactive     Start interactive Q&A session"
             echo "  -q, --query           Search only (show relevant chunks)"
             echo "  -t, --think           Show thinking/reasoning (for deepseek-r1)"
+            echo "  -w, --web             Enable web search augmentation"
+            echo "  --web-sources N       Number of web sources to fetch (default: 3)"
             echo "  -h, --help            Show this help message"
             echo ""
             echo "Examples:"
             echo "  ./ask.sh \"What is the main topic?\""
             echo "  ./ask.sh -m mistral:latest \"Explain the key concepts\""
             echo "  ./ask.sh -t \"Complex question\"   # Show reasoning"
+            echo "  ./ask.sh -w \"What are the latest updates?\""
+            echo "  ./ask.sh -w --web-sources 5 \"Compare with current trends\""
             echo "  ./ask.sh -q \"configuration\""
             echo "  ./ask.sh -i"
             echo ""
@@ -91,6 +106,12 @@ if [ "$INTERACTIVE" = true ]; then
     if [ "$SHOW_THINKING" = true ]; then
         CMD="$CMD --think"
     fi
+    if [ "$WEB_SEARCH" = true ]; then
+        CMD="$CMD --web"
+    fi
+    if [ -n "$WEB_SOURCES" ]; then
+        CMD="$CMD --web-sources $WEB_SOURCES"
+    fi
     CMD="$CMD --interactive"
 elif [ "$QUERY_MODE" = true ]; then
     if [ -z "$QUESTION" ]; then
@@ -115,6 +136,12 @@ else
     fi
     if [ "$SHOW_THINKING" = true ]; then
         CMD="$CMD --think"
+    fi
+    if [ "$WEB_SEARCH" = true ]; then
+        CMD="$CMD --web"
+    fi
+    if [ -n "$WEB_SOURCES" ]; then
+        CMD="$CMD --web-sources $WEB_SOURCES"
     fi
     CMD="$CMD --ask \"$QUESTION\""
 fi

@@ -40,6 +40,23 @@ from typing import Optional
 import requests
 from dotenv import load_dotenv
 
+# =============================================================================
+# SEARCHLLM INTEGRATION
+# =============================================================================
+SEARCHLLM_PATH = Path("/home/cal/Desktop/SearchLLM/src")
+_searchllm_available = False
+
+if SEARCHLLM_PATH.exists():
+    sys.path.insert(0, str(SEARCHLLM_PATH))
+    try:
+        from search_engine import SearchEngine
+        from scraper import ContentScraper
+        from config import Config as SearchConfig
+        _searchllm_available = True
+    except ImportError as e:
+        print(f"⚠️  SearchLLM import failed: {e}")
+        _searchllm_available = False
+
 # Load environment variables from .env file
 load_dotenv()
 
@@ -87,6 +104,10 @@ _config = {
     "document_path": DOCUMENT_PATH,
     "db_path": DB_PATH,
     "show_thinking": False,
+    # Web search settings
+    "web_search": False,
+    "web_sources": 3,
+    "web_scrape": True,
 }
 
 
@@ -495,6 +516,67 @@ def format_context(chunks: list[dict]) -> str:
 
 
 # =============================================================================
+# WEB SEARCH FUNCTIONS
+# =============================================================================
+
+def web_search(query: str, num_sources: int = 3, scrape: bool = True) -> list[dict]:
+    """
+    Search the web using SearchLLM integration.
+    
+    Returns a list of search results with title, url, snippet, and optionally full_content.
+    """
+    if not _searchllm_available:
+        print("⚠️  Web search not available (SearchLLM not found)")
+        return []
+    
+    try:
+        # Initialize SearchLLM config
+        config = SearchConfig()
+        # Override to use DuckDuckGo (free, no API key)
+        config.search_provider = 'duckduckgo'
+        
+        # Initialize search engine
+        search_engine = SearchEngine(config)
+        results = search_engine.search(query, num_results=num_sources)
+        
+        if not results:
+            return []
+        
+        # Optionally scrape full content
+        if scrape:
+            scraper = ContentScraper(config)
+            results = scraper.extract_content(results)
+        
+        return results
+        
+    except Exception as e:
+        print(f"⚠️  Web search error: {e}")
+        return []
+
+
+def format_web_context(web_results: list[dict]) -> str:
+    """Format web search results as context for the LLM."""
+    if not web_results:
+        return ""
+    
+    context_parts = []
+    for i, result in enumerate(web_results, 1):
+        title = result.get('title', 'Untitled')
+        url = result.get('url', '')
+        # Prefer full content if available, otherwise use snippet
+        content = result.get('full_content') or result.get('snippet', '')
+        
+        # Truncate if too long
+        max_chars = 2000
+        if len(content) > max_chars:
+            content = content[:max_chars] + "..."
+        
+        context_parts.append(f"[Web Source {i}] {title}\nURL: {url}\n{content}")
+    
+    return "\n\n---\n\n".join(context_parts)
+
+
+# =============================================================================
 # QUERY MODES
 # =============================================================================
 
@@ -516,38 +598,74 @@ def query_mode(query: str, show_context: bool = True):
     return results
 
 
-def build_prompt(question: str, context: str) -> str:
-    """Build the prompt for the LLM."""
+def build_prompt(question: str, context: str, web_context: str = "") -> str:
+    """Build the prompt for the LLM, optionally including web search results."""
     if CUSTOM_SYSTEM_PROMPT:
         # Use custom system prompt with placeholders
         system_prompt = CUSTOM_SYSTEM_PROMPT.format(
             document_name=DOCUMENT_NAME,
             context=context
         )
-        return f"{system_prompt}\n\nQUESTION: {question}"
+        prompt = f"{system_prompt}\n\n"
+        if web_context:
+            prompt += f"ADDITIONAL WEB SEARCH RESULTS:\n{web_context}\n\n"
+        prompt += f"QUESTION: {question}"
+        return prompt
     
     # Default prompt
     doc_desc = f" ({DOCUMENT_DESCRIPTION})" if DOCUMENT_DESCRIPTION else ""
-    return f"""You are an expert assistant for "{DOCUMENT_NAME}"{doc_desc}.
+    prompt = f"""You are an expert assistant for "{DOCUMENT_NAME}"{doc_desc}.
 Use the following reference material to answer the question accurately and helpfully.
-If the reference doesn't contain the answer, say so and provide general guidance if possible.
 
-REFERENCE MATERIAL:
+REFERENCE MATERIAL FROM DOCUMENT:
 {context}
+"""
+    
+    if web_context:
+        prompt += f"""
+ADDITIONAL WEB SEARCH RESULTS:
+{web_context}
 
+Note: Prefer information from the document when available. Use web results for additional context, 
+current information, or topics not covered in the document. Cite sources appropriately.
+"""
+    
+    prompt += f"""
 QUESTION: {question}
 
-Provide a clear, helpful answer. Include specific details from the reference when relevant."""
+Provide a clear, helpful answer. Include specific details from the references when relevant."""
+    
+    return prompt
 
 
 def ask_with_rag(question: str):
-    """Query with RAG context and send to Ollama."""
+    """Query with RAG context, optionally augmented with web search."""
     print(f"🔍 Finding relevant content for: {question}\n")
     
+    # Step 1: Get PDF/document context
     results = search(question, top_k=_config["top_k"])
     context = format_context(results)
     
-    prompt = build_prompt(question, context)
+    # Step 2: Get web context if enabled
+    web_context = ""
+    if _config["web_search"]:
+        if not _searchllm_available:
+            print("⚠️  Web search requested but SearchLLM is not available")
+        else:
+            print(f"🌐 Searching the web ({_config['web_sources']} sources)...")
+            web_results = web_search(
+                question,
+                num_sources=_config["web_sources"],
+                scrape=_config["web_scrape"]
+            )
+            if web_results:
+                web_context = format_web_context(web_results)
+                print(f"   Found {len(web_results)} web sources\n")
+            else:
+                print("   No web results found\n")
+    
+    # Step 3: Build combined prompt
+    prompt = build_prompt(question, context, web_context)
     
     llm_model = _config["llm_model"]
     print(f"📤 Sending to {llm_model} with context...\n")
@@ -663,7 +781,9 @@ def interactive_mode():
     """Interactive Q&A mode with RAG."""
     print(f"📚 RAG Assistant for: {DOCUMENT_NAME}")
     print(f"🤖 Using model: {_config['llm_model']}")
-    print("   Type 'quit' to exit, 'model <name>' to change model")
+    web_status = "enabled" if _config["web_search"] else "disabled"
+    print(f"🌐 Web search: {web_status}")
+    print("   Commands: 'quit' to exit, 'model <name>' to change model, 'web' to toggle web search")
     print("=" * 50)
     
     while True:
@@ -679,6 +799,13 @@ def interactive_mode():
                 new_model = question[6:].strip()
                 _config["llm_model"] = new_model
                 print(f"🔄 Switched to model: {new_model}")
+                continue
+            
+            # Allow toggling web search mid-session
+            if question.lower() == 'web':
+                _config["web_search"] = not _config["web_search"]
+                status = "enabled" if _config["web_search"] else "disabled"
+                print(f"🌐 Web search {status}")
                 continue
             
             ask_with_rag(question)
@@ -700,6 +827,8 @@ def status_mode():
     print(f"   Embed model: {_config['embed_model']}")
     print(f"   LLM model: {_config['llm_model']}")
     print(f"   Ollama URL: {OLLAMA_URL}")
+    web_status = "✅ available" if _searchllm_available else "❌ not available"
+    print(f"   Web search: {web_status}")
     
     if not db_path.exists():
         print("\n❌ No database found. Run with --build first.")
@@ -742,6 +871,15 @@ def check_ollama():
             print(f"   - {model['name']}")
         if len(models) > 10:
             print(f"   ... and {len(models) - 10} more")
+        
+        # Check web search availability
+        print()
+        if _searchllm_available:
+            print(f"✅ Web search available (SearchLLM at {SEARCHLLM_PATH})")
+        else:
+            print(f"⚠️  Web search not available")
+            print(f"   SearchLLM not found at {SEARCHLLM_PATH}")
+        
         return True
     except requests.exceptions.ConnectionError:
         print(f"❌ Cannot connect to Ollama at {OLLAMA_URL}")
@@ -785,6 +923,15 @@ Examples:
     
   Interactive mode:
     python rag_embedder.py --interactive
+    
+  Ask with web search augmentation:
+    python rag_embedder.py --web --ask "What are the latest updates?"
+    
+  Web search with more sources:
+    python rag_embedder.py --web --web-sources 5 --ask "Compare with current trends"
+    
+  Web search + thinking mode (for DeepSeek-R1):
+    python rag_embedder.py --web --think --ask "Complex analysis question"
 
 Configuration:
   Edit .env file to customize document path, models, and other settings.
@@ -818,6 +965,12 @@ Configuration:
                         help="Path to database (overrides .env)")
     parser.add_argument("--think", "-t", action="store_true",
                         help="Show thinking/reasoning process (for deepseek-r1 and similar models)")
+    parser.add_argument("--web", "-w", action="store_true",
+                        help="Enable web search augmentation")
+    parser.add_argument("--web-sources", type=int, default=3,
+                        help="Number of web sources to fetch (default: 3)")
+    parser.add_argument("--no-scrape", action="store_true",
+                        help="Use web snippets only, don't scrape full page content (faster)")
     
     args = parser.parse_args()
     
@@ -832,6 +985,12 @@ Configuration:
         _config["db_path"] = Path(args.db)
     if args.think:
         _config["show_thinking"] = True
+    if args.web:
+        _config["web_search"] = True
+    if args.web_sources:
+        _config["web_sources"] = args.web_sources
+    if args.no_scrape:
+        _config["web_scrape"] = False
     
     if args.build:
         build_index(force_rebuild=args.force)
